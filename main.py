@@ -939,11 +939,12 @@ def dashboard_qualifica():
             continue
 
         if file_key == "risk_management":
-            risk_paths = [get_current_base_path() / filename for filename in RISK_WORKBOOKS.values()]
+            risk_models = current_risk_workbooks()
+            risk_paths = [get_current_base_path() / filename for filename in risk_models.values()]
             available_rows.append({
                 "Area": page_label,
-                "File": " + ".join(RISK_WORKBOOKS.values()),
-                "Disponibilità": f"{sum(path.exists() for path in risk_paths)} / 2 file presenti",
+                "File": " + ".join(risk_models.values()),
+                "Disponibilità": f"{sum(path.exists() for path in risk_paths)} / {len(risk_paths)} file presenti",
                 "Record": "Vedi area Risk Management",
             })
             continue
@@ -1291,6 +1292,58 @@ RISK_WORKBOOKS = {
     "Mod.01.PO.06.1 — Valutazione rischi (RPN)": "Mod.01.PO.06.1_VR.xlsx",
 }
 
+BIRINDELLI_RISK_FILE = "MOD-610-B-Risk_Management.xlsx"
+
+def current_risk_workbooks():
+    if get_current_company_slug() == "birindellipaolo":
+        return {"MOD-610-B — Risk Management": BIRINDELLI_RISK_FILE}
+    return RISK_WORKBOOKS
+
+def load_birindelli_risks(path):
+    df = normalize_df(pd.read_excel(path, sheet_name=0))
+    required = {"ID", "Area", "Descrizione rischio", "Probabilità", "Conseguenza", "Indice", "Valutazione", "Rischio residuo", "Valutazione residuo"}
+    if not required.issubset(df.columns):
+        raise ValueError("Intestazioni MOD-610-B non riconosciute")
+    df = df[df["ID"].astype(str).str.strip().ne("")].copy()
+    if not is_admin():
+        public = ["ID", "Area", "Probabilità", "Conseguenza", "Indice", "Valutazione", "Rischio residuo", "Valutazione residuo", "Δ (Indice - Residuo)"]
+        df = df[[c for c in public if c in df.columns]]
+    return df
+
+def render_birindelli_risks(path):
+    df = load_birindelli_risks(path)
+    key = "risk_birindelli_mod610b"
+    with st.expander("Filtri e ricerca", expanded=True):
+        for field in ("Area", "Valutazione", "Valutazione residuo"):
+            choices = sorted(df[field].astype(str).unique())
+            selected = st.multiselect(field, choices, key=f"{key}_{field}")
+            if selected:
+                df = df[df[field].astype(str).isin(selected)]
+        query = st.text_input("Cerca nei campi consultabili", key=f"{key}_search")
+        if query.strip():
+            df = df[df.astype(str).apply(lambda row: row.str.contains(query.strip(), case=False, regex=False)).any(axis=1)]
+    st.caption("Valutazioni e indici originali del MOD-610-B, senza ricalcolo con scale di altri modelli.")
+    cols = st.columns(4)
+    cols[0].metric("Rischi", len(df))
+    for col, level in zip(cols[1:], ("Alto", "Medio", "Basso")):
+        col.metric(f"Residuo {level.lower()}", int(df["Valutazione residuo"].astype(str).str.lower().eq(level.lower()).sum()))
+    summary = pd.DataFrame({"Livello": ["Alto", "Medio", "Basso"], "Iniziale": [int(df["Valutazione"].astype(str).str.lower().eq(x).sum()) for x in ("alto", "medio", "basso")], "Residuo": [int(df["Valutazione residuo"].astype(str).str.lower().eq(x).sum()) for x in ("alto", "medio", "basso")]})
+    st.bar_chart(summary.set_index("Livello"))
+    st.markdown("### Matrice probabilità × conseguenza — numero di rischi")
+    prob = pd.to_numeric(df["Probabilità"], errors="coerce")
+    cons = pd.to_numeric(df["Conseguenza"], errors="coerce")
+    matrix = pd.crosstab(prob, cons)
+    if not matrix.empty:
+        render_risk_table(matrix.reset_index(), "MOD610B", colorize=False)
+    st.markdown("### Registro rischi")
+    render_risk_table(df, "MOD610B", caption=f"Record filtrati: {len(df)}")
+    if not df.empty:
+        selected = st.selectbox("Scheda record", range(len(df)), format_func=lambda i: str(df.iloc[i]["ID"]), key=f"{key}_record")
+        render_risk_table(df.iloc[[selected]], "MOD610B")
+    if is_admin():
+        st.download_button("Scarica modulo Excel originale", data=path.read_bytes(), file_name=path.name, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"{key}_download")
+
+
 def risk_number(value):
     return pd.to_numeric(str(value).strip().replace(",", "."), errors="coerce")
 
@@ -1316,7 +1369,7 @@ def risk_cell_style(column, value, scale, opportunity=False):
     elif name in ("indice", "rischio residuo") or "rpn" in name or name.startswith("indice iniziale") or name.startswith("indice residuo"):
         if opportunity:
             color = "#d0e8ff" if pd.notna(numeric) and numeric > 0 else ""
-        else:
+        elif scale != "MOD610B":
             color = colors.get(risk_level(value, scale).lower(), "")
     elif scale == "P×C" and name in ("probabilità", "conseguenza", "prob.", "cons."):
         if pd.notna(numeric):
@@ -1495,7 +1548,7 @@ def render_risk_analysis(df, scale, key):
 def viewer_risk_management():
     st.markdown("## ⚠️ Risk Management")
     st.caption(f"Azienda: {get_current_company_name()} · Consultazione in sola lettura")
-    available = {label: get_current_base_path() / filename for label, filename in RISK_WORKBOOKS.items()}
+    available = {label: get_current_base_path() / filename for label, filename in current_risk_workbooks().items()}
     for label, path in available.items():
         if not path.exists():
             st.info(f"{label}: modulo non disponibile per l'azienda corrente.")
@@ -1504,6 +1557,12 @@ def viewer_risk_management():
         return
     selected = st.selectbox("Modulo rischi", present, key="risk_management_workbook")
     path = available[selected]
+    if path.name == BIRINDELLI_RISK_FILE:
+        try:
+            render_birindelli_risks(path)
+        except Exception as exc:
+            st.error(f"Impossibile leggere il modulo MOD-610-B: {exc}")
+        return
     scale = "RPN" if path.name == "Mod.01.PO.06.1_VR.xlsx" else "P×C"
     mode = st.radio("Visualizzazione", ["Analisi rischi", "Fogli del modulo"], horizontal=True, key="risk_management_mode")
     key = f"risk_{get_current_company_slug()}_{scale}"
