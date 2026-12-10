@@ -188,7 +188,8 @@ inject_css()
 # banale, selezione testo, tasto destro e scorciatoie comuni.
 # =========================================================
 def apply_anti_copy_protection():
-    if not ANTI_COPY_PROTECTION:
+    if not ANTI_COPY_PROTECTION or is_admin():
+        components.html("<script>window.parent.document.__sgqAntiCopyActive = false;</script>", height=0, width=0)
         return
 
     st.markdown(
@@ -226,6 +227,7 @@ def apply_anti_copy_protection():
         <script>
         (function () {
             const doc = window.parent.document;
+            doc.__sgqAntiCopyActive = true;
 
             function isEditable(el) {
                 if (!el) return false;
@@ -254,7 +256,7 @@ def apply_anti_copy_protection():
                 doc.__sgqAntiCopyInstalled = true;
 
                 doc.addEventListener('contextmenu', function (e) {
-                    if (!isEditable(e.target)) {
+                    if (doc.__sgqAntiCopyActive && !isEditable(e.target)) {
                         e.preventDefault();
                         clearSelection();
                         return false;
@@ -262,7 +264,7 @@ def apply_anti_copy_protection():
                 }, true);
 
                 doc.addEventListener('copy', function (e) {
-                    if (!isEditable(e.target)) {
+                    if (doc.__sgqAntiCopyActive && !isEditable(e.target)) {
                         e.preventDefault();
                         clearSelection();
                         return false;
@@ -270,7 +272,7 @@ def apply_anti_copy_protection():
                 }, true);
 
                 doc.addEventListener('cut', function (e) {
-                    if (!isEditable(e.target)) {
+                    if (doc.__sgqAntiCopyActive && !isEditable(e.target)) {
                         e.preventDefault();
                         clearSelection();
                         return false;
@@ -278,14 +280,14 @@ def apply_anti_copy_protection():
                 }, true);
 
                 doc.addEventListener('selectstart', function (e) {
-                    if (!isEditable(e.target)) {
+                    if (doc.__sgqAntiCopyActive && !isEditable(e.target)) {
                         e.preventDefault();
                         return false;
                     }
                 }, true);
 
                 doc.addEventListener('dragstart', function (e) {
-                    if (!isEditable(e.target)) {
+                    if (doc.__sgqAntiCopyActive && !isEditable(e.target)) {
                         e.preventDefault();
                         return false;
                     }
@@ -295,7 +297,7 @@ def apply_anti_copy_protection():
                     const key = (e.key || '').toLowerCase();
                     const combo = e.ctrlKey || e.metaKey;
 
-                    if (isEditable(e.target)) return true;
+                    if (!doc.__sgqAntiCopyActive || isEditable(e.target)) return true;
 
                     // Blocca copia, taglia, seleziona tutto, salva, stampa, sorgente pagina.
                     if (combo && ['c', 'x', 'a', 's', 'p', 'u'].includes(key)) {
@@ -324,7 +326,7 @@ def apply_anti_copy_protection():
         width=0,
     )
 
-apply_anti_copy_protection()
+# Protezione applicata dopo la verifica delle credenziali.
 
 # =========================================================
 # LOGHI DINAMICI
@@ -519,6 +521,40 @@ def _secrets_dict(section: str) -> dict:
         return {}
 
 
+def is_admin() -> bool:
+    """Ruolo esplicito nei secrets, valido solo per una sessione autenticata."""
+    if not st.session_state.get("viewer_logged", False):
+        return False
+    username = st.session_state.get("viewer_user", "")
+    return bool(username and username in _secrets_dict("viewer_users")
+                and _secrets_dict("viewer_user_roles").get(username) == "admin")
+
+
+def configured_companies() -> list[str]:
+    """Elenco aziende configurate; non accetta percorsi o slug arbitrari."""
+    import re
+    candidates = set(_secrets_dict("viewer_user_companies").values())
+    candidates.update(_secrets_dict("viewer_company_names"))
+    candidates.update(_secrets_dict("drive_folders"))
+    candidates.update(str(k).lower() for k in _secrets_dict("folders"))
+    return sorted({v for v in candidates if isinstance(v, str)
+                   and re.fullmatch(r"[A-Za-z0-9_-]+", v)},
+                  key=lambda slug: get_company_display_name(slug).casefold())
+
+
+def select_admin_company():
+    companies = configured_companies()
+    if not companies:
+        st.error("Nessuna azienda configurata nei secrets.")
+        st.stop()
+    current = get_current_company_slug()
+    selected = st.sidebar.selectbox("Seleziona azienda", companies,
+        index=companies.index(current) if current in companies else 0,
+        format_func=get_company_display_name, key="admin_company_selector")
+    st.session_state.viewer_company_slug = selected
+    st.session_state.viewer_company_name = get_company_display_name(selected)
+
+
 def get_user_company_slug(username: str) -> str:
     """
     Restituisce lo slug aziendale associato all'utente.
@@ -529,8 +565,8 @@ def get_user_company_slug(username: str) -> str:
     guest_2 = "shipping_service"
     """
     user_companies = _secrets_dict("viewer_user_companies")
-    slug = str(user_companies.get(username, DEFAULT_COMPANY_SLUG)).strip()
-    return slug or DEFAULT_COMPANY_SLUG
+    slug = str(user_companies.get(username, "")).strip()
+    return slug if slug in configured_companies() else ""
 
 
 def get_company_display_name(slug: str) -> str:
@@ -583,17 +619,28 @@ def get_current_base_path() -> Path:
     slug = get_current_company_slug()
     company_path = ROOT_MODULES_DIR / slug / "moduli_compilati"
 
-    if company_path.exists():
+    if company_path.exists() and company_path.resolve().is_relative_to(ROOT_MODULES_DIR.resolve()):
         return company_path
 
-    return DEFAULT_BASE_PATH
+    # Non usare una cartella comune come fallback di un'altra azienda.
+    # Compatibilità legacy solo se esplicitamente attribuita nei secrets.
+    legacy_slug = str(_secrets_dict("viewer_storage").get("legacy_company", ""))
+    if slug and slug == legacy_slug and DEFAULT_BASE_PATH.is_dir():
+        return DEFAULT_BASE_PATH
+    if not company_path.resolve().is_relative_to(ROOT_MODULES_DIR.resolve()):
+        raise ValueError("Percorso aziendale non valido")
+    return company_path
 
 
 def get_file_path(file_key: str) -> Path:
     fname = FILE_MAP.get(file_key)
     if not fname:
         raise ValueError(f"Modulo non mappato: {file_key}")
-    return get_current_base_path() / fname
+    base = get_current_base_path().resolve()
+    path = base / fname
+    if not path.resolve().is_relative_to(base):
+        raise ValueError("Percorso modulo non valido")
+    return path
 
 
 def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -605,6 +652,9 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
 
 def hide_sensitive_columns(df: pd.DataFrame, file_key: str) -> pd.DataFrame:
     df = df.copy()
+
+    if is_admin():
+        return df
 
     hidden_cols = set(HIDDEN_COLUMNS_BY_MODULE.get(file_key, []))
 
@@ -711,7 +761,7 @@ def render_no_copy_table(df: pd.DataFrame, caption: str | None = None, max_rows:
 
 
 def render_view_table(df: pd.DataFrame, caption: str | None = None):
-    if USE_STATIC_NO_COPY_TABLES:
+    if USE_STATIC_NO_COPY_TABLES and not is_admin():
         render_no_copy_table(df, caption=caption)
     else:
         st.dataframe(df, use_container_width=True, hide_index=True)
@@ -732,9 +782,20 @@ def check_login() -> bool:
         st.session_state.viewer_company_name = get_company_display_name(DEFAULT_COMPANY_SLUG)
 
     if st.session_state.viewer_logged:
+        username = st.session_state.viewer_user
+        if username not in _secrets_dict("viewer_users") or (not is_admin() and not get_user_company_slug(username)):
+            st.session_state.viewer_logged = False
+            st.session_state.viewer_user = ""
+            st.rerun()
+        if is_admin():
+            st.sidebar.caption("Ruolo: Amministratore")
+            select_admin_company()
+        else:
+            set_current_company_for_user(username)
         st.sidebar.success(f"Accesso effettuato: {st.session_state.viewer_user}")
         st.sidebar.caption(f"Azienda: {get_current_company_name()}")
         if st.sidebar.button("Logout", use_container_width=True):
+            st.session_state.pop("admin_company_selector", None)
             st.session_state.viewer_logged = False
             st.session_state.viewer_user = ""
             st.session_state.viewer_company_slug = DEFAULT_COMPANY_SLUG
@@ -755,7 +816,11 @@ def check_login() -> bool:
             st.sidebar.error("File secrets.toml non configurato: manca [viewer_users].")
             return False
 
-        if username in users and users[username] == password:
+        import hmac
+        if username in users and hmac.compare_digest(str(users[username]).encode(), password.encode()):
+            if _secrets_dict("viewer_user_roles").get(username) != "admin" and not get_user_company_slug(username):
+                st.sidebar.error("Nessuna azienda assegnata all'utente. Contattare l'amministratore.")
+                return False
             st.session_state.viewer_logged = True
             st.session_state.viewer_user = username
             set_current_company_for_user(username)
@@ -795,10 +860,9 @@ def dashboard_qualifica():
             unsafe_allow_html=True,
         )
 
-    st.info(
+    st.info("Area amministrativa: consultazione integrale in sola lettura." if is_admin() else
         "Il portale è in sola lettura: non consente inserimenti, modifiche o cancellazioni. "
-        "Le informazioni mostrate sono limitate alle evidenze condivisibili ai fini della qualifica fornitore."
-    )
+        "Le informazioni mostrate sono limitate alle evidenze condivisibili ai fini della qualifica fornitore.")
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
@@ -1046,7 +1110,7 @@ def viewer_audit_esterno():
     ]
     plan_public_cols = [c for c in plan_public_cols if c in plan_view.columns]
     render_view_table(
-        plan_view[plan_public_cols] if plan_public_cols else plan_view,
+        plan_view if is_admin() else plan_view[plan_public_cols],
         caption=f"Audit visualizzati: {len(plan_view)} / {len(plan)}",
     )
 
@@ -1095,7 +1159,7 @@ def viewer_audit_esterno():
     ]
     follow_public_cols = [c for c in follow_public_cols if c in follow_view.columns]
     render_view_table(
-        follow_view[follow_public_cols] if follow_public_cols else follow_view,
+        follow_view if is_admin() else follow_view[follow_public_cols],
         caption=f"Follow-up visualizzati: {len(follow_view)} / {len(follow)}",
     )
 
@@ -1164,7 +1228,7 @@ def viewer_readonly(file_key: str):
 
     st.markdown("### 📋 Dati consultabili")
     render_view_table(df_view, caption=f"Record visualizzati: {len(df_view)} / {len(df)}")
-    if ALLOW_CSV_DOWNLOAD and not df_view.empty:
+    if (is_admin() or ALLOW_CSV_DOWNLOAD) and not df_view.empty:
         csv = df_view.to_csv(index=False, sep=";").encode("utf-8-sig")
         st.download_button(
             "⬇️ Scarica CSV",
@@ -1270,6 +1334,11 @@ def render_risk_table(df, scale, caption="", colorize=True):
     """Tabella HTML protetta con gli stessi colori della Suite, limitata all'area rischi."""
     if df.empty:
         st.info("Nessun dato da visualizzare.")
+        return
+    if is_admin():
+        st.dataframe(df.style.apply(lambda col: [risk_cell_style(col.name, v, scale) if colorize else "" for v in col]), use_container_width=True, hide_index=True)
+        if caption:
+            st.caption(caption)
         return
     shown = df.head(MAX_STATIC_TABLE_ROWS) if MAX_STATIC_TABLE_ROWS else df
     header = "".join(f"<th>{html.escape(str(c))}</th>" for c in shown.columns)
@@ -1494,7 +1563,7 @@ def viewer_verbale_audit_pdf():
         dpi = st.selectbox("Definizione", [150, 200, 100], format_func=lambda value: {100: "Standard", 150: "Alta", 200: "Molto alta"}[value], key=f"{key}_dpi")
         st.image(render_verbale_page(path, page, dpi), use_container_width=True)
         st.caption(f"{path.name} — pagina {page + 1} di {pages}")
-        if ALLOW_DOCUMENT_DOWNLOAD:
+        if is_admin() or ALLOW_DOCUMENT_DOWNLOAD:
             st.download_button("Scarica verbale PDF", data=path.read_bytes(), file_name=path.name, mime="application/pdf", key=f"{key}_download")
     except Exception as exc:
         st.error(f"Impossibile visualizzare il verbale PDF: {exc}")
@@ -1634,7 +1703,115 @@ def render_drive_pdf_page(pdf_bytes: bytes, page_number: int, dpi: int = 150) ->
         return document[page_number].get_pixmap(dpi=dpi, alpha=False).tobytes("png")
 
 
+def viewer_admin_drive():
+    if not is_admin():
+        st.stop()
+    st.markdown("## Sistema di Gestione — archivio completo Drive")
+    st.caption(get_current_company_name() + " · Sola lettura")
+    root = get_current_drive_root_id()
+    if not root:
+        st.info("Nessuna cartella Drive configurata.")
+        return
+    if st.button("Aggiorna archivio", key="admin_drive_refresh"):
+        drive_list_children.clear()
+        drive_download_file.clear()
+        render_drive_pdf_page.clear()
+        st.rerun()
+    try:
+        parent = root
+        visited = {root}
+        depth = 0
+        while True:
+            items = drive_list_children(parent)
+            folders = [i for i in items if i.get("mimeType") == DRIVE_FOLDER_MIME and i["id"] not in visited]
+            chosen = st.selectbox("Cartella" if depth == 0 else "Sottocartella", [None] + folders,
+                format_func=lambda i: i["name"] if i else "Mostra file di questa cartella",
+                key=f"admin_drive_folder_{get_current_company_slug()}_{parent}")
+            if chosen is None:
+                break
+            parent = chosen["id"]
+            visited.add(parent)
+            depth += 1
+        files = [i for i in items if i.get("mimeType") not in (DRIVE_FOLDER_MIME, "application/vnd.google-apps.shortcut")]
+        if not files:
+            st.info("Nessun file in questa cartella.")
+            return
+        item = st.selectbox("Documento", files, format_func=lambda i: i["name"], key=f"admin_drive_file_{parent}")
+        if not st.checkbox("Apri documento / abilita download", key=f"admin_drive_open_{item['id']}"):
+            return
+        mime = item.get("mimeType", "application/octet-stream")
+        name = item["name"]
+        native = {"application/vnd.google-apps.document": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"),
+                  "application/vnd.google-apps.spreadsheet": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"),
+                  "application/vnd.google-apps.presentation": ("application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx")}
+        if mime in native:
+            mime, ext = native[mime]
+            data = get_drive_service().files().export_media(fileId=item["id"], mimeType=mime).execute()
+            name += ext
+        elif mime.startswith("application/vnd.google-apps."):
+            st.info("Formato Google nativo non supportato per l'esportazione.")
+            return
+        else:
+            data = drive_download_file(item["id"])
+        st.download_button("Scarica originale / esportazione", data=data, file_name=name, mime=mime, key=f"admin_drive_dl_{item['id']}")
+        if mime == DRIVE_PDF_MIME or name.lower().endswith(".pdf"):
+            import pymupdf
+            with pymupdf.open(stream=data, filetype="pdf") as doc:
+                if doc.needs_pass or not doc.page_count:
+                    st.warning("PDF protetto o privo di pagine.")
+                    return
+                page = st.selectbox("Pagina", range(doc.page_count), format_func=lambda n: str(n+1), key=f"admin_drive_page_{item['id']}")
+            st.image(render_drive_pdf_page(data, page), use_container_width=True)
+        elif name.lower().endswith((".xlsx", ".xlsm", ".xls")):
+            from io import BytesIO
+            with pd.ExcelFile(BytesIO(data)) as book:
+                sheet = st.selectbox("Foglio", book.sheet_names, key=f"admin_drive_sheet_{item['id']}")
+                st.dataframe(book.parse(sheet, header=None).fillna("").astype(str), use_container_width=True, hide_index=True)
+        elif mime.startswith("image/"):
+            st.image(data)
+        else:
+            st.caption("Formato disponibile tramite download; anteprima non prevista.")
+    except Exception as exc:
+        st.error(f"Impossibile consultare l'archivio Drive: {exc}")
+
+
+def viewer_admin_local():
+    if not is_admin():
+        st.stop()
+    st.markdown("## Archivio moduli integrale")
+    base = get_current_base_path().resolve()
+    if not base.is_dir():
+        st.info("Cartella moduli non disponibile per l'azienda selezionata.")
+        return
+    files = sorted(p for p in base.rglob("*") if p.is_file() and p.resolve().is_relative_to(base) and not p.name.startswith("~$"))
+    if not files:
+        st.info("Nessun modulo disponibile.")
+        return
+    path = st.selectbox("File", files, format_func=lambda p: str(p.relative_to(base)), key=f"admin_local_{get_current_company_slug()}")
+    st.download_button("Scarica file originale", path.read_bytes(), file_name=path.name)
+    try:
+        if path.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
+            with pd.ExcelFile(path) as book:
+                sheet = st.selectbox("Foglio", book.sheet_names, key=f"admin_local_sheet_{path}")
+                st.dataframe(book.parse(sheet, header=None).fillna("").astype(str), use_container_width=True, hide_index=True)
+        elif path.suffix.lower() == ".pdf":
+            import pymupdf
+            with pymupdf.open(str(path)) as doc:
+                if doc.needs_pass or not doc.page_count:
+                    st.warning("PDF protetto o privo di pagine.")
+                    return
+                page = st.selectbox("Pagina", range(doc.page_count), format_func=lambda n: str(n+1), key=f"admin_local_page_{path}")
+            st.image(render_verbale_page(path, page), use_container_width=True)
+        else:
+            st.caption("File disponibile tramite download.")
+    except Exception as exc:
+        st.error(f"Anteprima non disponibile: {exc}")
+
+
 def viewer_sistema_gestione():
+    if is_admin():
+        viewer_admin_drive()
+        return
     st.markdown("<div class='main-title'>📚 Sistema di Gestione</div>", unsafe_allow_html=True)
     st.markdown(
         f"<div class='main-subtitle'>Documentazione ufficiale condivisa — "
@@ -1774,14 +1951,18 @@ def viewer_sistema_gestione():
 # APP
 # =========================================================
 def main():
+    if not check_login():
+        render_login_home()
+        st.stop()
+
+    apply_anti_copy_protection()
     with st.sidebar:
         sidebar_logo()
         st.markdown(f"### {APP_TITLE}")
         st.caption(APP_SUBTITLE)
-
-    if not check_login():
-        render_login_home()
-        st.stop()
+    pages = dict(EXTERNAL_PAGES)
+    if is_admin():
+        pages["📂 Archivio moduli integrale"] = "admin_local"
 
     with st.sidebar:
         st.markdown("---")
@@ -1789,13 +1970,13 @@ def main():
         st.markdown("### Navigazione")
         selected_label = st.radio(
             "Seleziona area",
-            list(EXTERNAL_PAGES.keys()),
+            list(pages.keys()),
             label_visibility="collapsed",
         )
-        selected_page = EXTERNAL_PAGES[selected_label]
+        selected_page = pages[selected_label]
 
         st.markdown("---")
-        st.caption("Versione viewer esterno - sola lettura")
+        st.caption("Amministratore — sola lettura" if is_admin() else "Versione viewer esterno - sola lettura")
         st.caption(f"Aggiornamento pagina: {datetime.now().strftime('%d/%m/%Y %H:%M')}")
 
     if selected_page == "dashboard":
@@ -1806,6 +1987,8 @@ def main():
         viewer_verbale_audit_pdf()
     elif selected_page == "risk_management":
         viewer_risk_management()
+    elif selected_page == "admin_local" and is_admin():
+        viewer_admin_local()
     elif selected_page == "sistema_gestione":
         viewer_sistema_gestione()
     else:
